@@ -1,0 +1,2 @@
+#cmakedefine LIBPWSAFE_VERSION "@LIBPWSAFE_VERSION@"
+#cmakedefine HAVE_PWUID
