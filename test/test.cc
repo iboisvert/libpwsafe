@@ -641,3 +641,94 @@ TEST(Test, WriteFieldOverMaxLengthFails)
     EXPECT_TRUE(read_file(pathname).empty());
     remove(pathname);
 }
+
+/**
+ * Decrypt the records of a database written by pws_db_write(), let `edit`
+ * change the plaintext blocks, and encrypt them back into the file
+ */
+template <typename Edit>
+static void edit_db_plaintext(const char *pathname, const char *password, Edit edit)
+{
+    std::vector<char> data = read_file(pathname);
+    const size_t header_len = sizeof(Block) + 2 * SHA1_DIGEST_SIZE + sizeof(Block);
+    ASSERT_GT(data.size(), header_len);
+    ASSERT_EQ(0u, (data.size() - header_len) % BLOCK_SIZE);
+
+    int rc = -1;
+    PwsDb pdb;
+    ASSERT_TRUE(db_open(pathname, password, &pdb, &rc));
+    fclose(pdb.db_file);
+    pdb.db_file = NULL;
+
+    std::vector<uint8_t> plain(data.begin() + header_len, data.end());
+    for (size_t i = 0; i < plain.size(); i += BLOCK_SIZE)
+        db_decode_block(&pdb, &plain[i]);
+
+    edit(plain);
+
+    memcpy(pdb.cbc, pdb.db_header.iv, sizeof(pdb.cbc));
+    for (size_t i = 0; i < plain.size(); i += BLOCK_SIZE)
+        db_encode_block(&pdb, &plain[i]);
+    memcpy(&data[header_len], plain.data(), plain.size());
+    write_file(pathname, data.data(), data.size());
+}
+
+/** Size of the buffer db_read_next_field() allocates for a value of `len` bytes */
+static size_t field_alloc_len(size_t len)
+{
+    size_t nblocks = (len + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    if (nblocks < 1) nblocks = 1;
+    return nblocks * BLOCK_SIZE + 1;
+}
+
+TEST(Test, ReadFieldLeavesOnlyZerosAfterTheValue)
+{
+    int rc = -1;
+    char pathname[L_tmpnam + 1];
+    (void)!tmpnam(pathname);
+    char title[] = "title", password[] = "abcdefXsecret", notes[] = "notes";
+    PwsDbField title_rec = {NULL, FT_TITLE, title}, password_rec = {&title_rec, FT_PASSWORD, password},
+               notes_rec = {&password_rec, FT_NOTES, notes};
+    PwsDbRecord rec = {NULL, &notes_rec};
+    ASSERT_TRUE(pws_db_write(pathname, "password", &rec, &rc));
+
+    // Put an embedded NUL in the password, and non-zero padding after the
+    // password and the notes, as a file written by another program might
+    int edited = 0;
+    edit_db_plaintext(pathname, "password", [&](std::vector<uint8_t> &plain) {
+        for (size_t i = 0; i + BLOCK_SIZE <= plain.size();)
+        {
+            const uint8_t *b = &plain[i];
+            const uint32_t len = b[0] | (b[1] << 8) | (b[2] << 16) | ((uint32_t)b[3] << 24);
+            const uint8_t type = b[4];
+            const size_t data = i + BLOCK_SIZE, nblocks = field_alloc_len(len) / BLOCK_SIZE;
+            if (type == FT_PASSWORD || type == FT_NOTES)
+            {
+                for (size_t j = len; j < nblocks * BLOCK_SIZE; ++j) plain[data + j] = 'P';
+                if (type == FT_PASSWORD) plain[data + 3] = 0;
+                ++edited;
+            }
+            i = data + nblocks * BLOCK_SIZE;
+        }
+    });
+    ASSERT_EQ(2, edited);
+
+    PwsDbRecord *records = nullptr;
+    ASSERT_TRUE(pws_db_read(pathname, "password", &records, &rc));
+    ASSERT_NE(nullptr, records);
+    struct { PwsFieldType type; const char *value; size_t stored_len; } expected[] = {
+        {FT_PASSWORD, "abc", strlen(password)},
+        {FT_NOTES, "notes", strlen(notes)},
+    };
+    for (const auto &e : expected)
+    {
+        const char *value = pws_rec_get_field(records, e.type);
+        ASSERT_STREQ(e.value, value);
+        // The value's buffer was allocated by db_read_next_field(), so reading
+        // up to its allocated length is within bounds
+        for (size_t j = strlen(value); j < field_alloc_len(e.stored_len); ++j)
+            EXPECT_EQ(0, value[j]) << "field " << e.type << ", byte " << j;
+    }
+    pws_free_db_records(records);
+    remove(pathname);
+}
