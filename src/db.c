@@ -86,6 +86,8 @@ static void free_fields(PwsDbField *p)
         PwsDbField *pnext = p->next;
         if (p->value)
         {
+            // Every value holds only zeros after its terminating NUL
+            // (see db_read_next_field()), so zeroing strlen() bytes clears it
             size_t len = strlen(p->value);
             memset_func(p->value, 0, len);
             free(p->value);
@@ -414,6 +416,12 @@ static bool db_read_next_field(PwsDb *pdb, PwsDbField **field, int *rc)
         uuid_bin_to_hex((unsigned char *)str, str, uuid_len/2);
         str[uuid_len] = 0;
     }
+
+    // free_fields() zeroes strlen(value) bytes, so zero everything after the
+    // value now: anything after an embedded NUL, and the padding of the last
+    // block, are decrypted plaintext too
+    const size_t used = strlen(str);
+    memset_func(str + used, 0, alloc_len - used);
 
     *field = alloc_field(type, str);
     if (!*field)
